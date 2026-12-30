@@ -1,0 +1,181 @@
+# 用 GitHub Actions 的 macOS runner 构建 macOS 的 userdata-root.img
+#
+# 用法：
+#   1. 把这个文件放到你自己 fork 的 UniXNU-sheng 仓库的 .github/workflows/ 下
+#   2. 确认仓库 Secrets 里已有 UNIXNU_UNIQUE_CHIP_ID（8 位十六进制）
+#   3. Actions → build-userdata-root → Run workflow，先跑 mode=help，把日志发回来
+#   4. 参数确认后跑 mode=build
+#
+# 说明：Apple 的 aea / compression_tool 只有 macOS 自带，所以这一步必须借 macOS runner。
+name: build-userdata-root
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "help = 先打印 CLI 用法；dry-run = 只解析不落盘；build = 真正构建"
+        type: choice
+        options: ["help", "dry-run", "build"]
+        default: "help"
+      os_profile:
+        description: "目标 profile（默认 macOS 27.3）"
+        type: string
+        default: "macos-27"
+      unixnu_ref:
+        description: "留空 = 从 configs/companion-pins.toml 自动取；也可以手填 40 位 commit"
+        type: string
+        default: ""
+      ipsw_url:
+        description: "留空 = 从 UniXNU profile.toml 里读；也可以手填 Apple 官方 IPSW 直链"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 350
+
+    steps:
+      - name: 空间自检
+        run: |
+          echo "--- 构建前磁盘 ---"
+          df -h /
+          # 清掉占位的模拟器运行时和旧缓存，给 30 GB 的 IPSW 腾地方
+          rm -rf ~/Library/Developer/CoreSimulator/Caches || true
+          rm -rf ~/Library/Caches/Homebrew || true
+          echo "--- 清理后 ---"
+          df -h /
+
+      - name: 检出设备仓库（你自己这个 fork）
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: 检出 UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          path: UniXNU
+          submodules: recursive
+
+      - name: 按 companion-pins 对齐 UniXNU 版本
+        env:
+          INPUT_REF: ${{ inputs.unixnu_ref }}
+        run: |
+          echo "--- device/configs/companion-pins.toml ---"
+          cat device/configs/companion-pins.toml || true
+          if [ -n "$INPUT_REF" ]; then
+            TARGET="$INPUT_REF"
+          else
+            TARGET=$(python3 - <<'PY'
+import re, pathlib
+p = pathlib.Path('device/configs/companion-pins.toml')
+txt = p.read_text() if p.exists() else ''
+m = re.search(r'unixnu\s*=\s*"([0-9a-fA-F]{7,40})"', txt)
+print(m.group(1) if m else '')
+PY
+            )
+          fi
+          if [ -n "$TARGET" ]; then
+            echo "checkout UniXNU @ $TARGET"
+            git -C UniXNU fetch --depth 1 origin "$TARGET" || git -C UniXNU fetch origin
+            git -C UniXNU checkout "$TARGET"
+          else
+            echo "::warning::companion-pins.toml 里没解析到 unixnu 的 commit，留在默认分支上继续"
+          fi
+          git -C UniXNU log -1 --oneline
+
+      - name: 安装工具链
+        run: |
+          brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw
+          {
+            echo "$HOME/.cargo/bin"
+            echo "/opt/homebrew/opt/llvm/bin"
+            echo "/opt/homebrew/opt/lld/bin"
+            echo "/opt/homebrew/opt/bison/bin"
+          } >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
+
+      - name: 关键工具自检
+        run: |
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc aea compression_tool ipsw xcrun; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: 找出 Apple IPSW 直链
+        id: ipsw
+        env:
+          INPUT_URL: ${{ inputs.ipsw_url }}
+          PROFILE: ${{ inputs.os_profile }}
+        run: |
+          if [ -n "$INPUT_URL" ]; then
+            URL="$INPUT_URL"
+          else
+            FILE=$(ls UniXNU/profiles/os/*/profile.toml | grep -i "${PROFILE#macos-}" | head -n1 || true)
+            [ -n "$FILE" ] || FILE=$(ls UniXNU/profiles/os/*/profile.toml | head -n1)
+            echo "profile file: $FILE"
+            cat "$FILE" || true
+            URL=$(grep -oE 'https://[^"'"'"' ]+\.ipsw' "$FILE" | head -n1 || true)
+          fi
+          if [ -z "$URL" ]; then
+            echo "::error::找不到 IPSW 直链，请把 ipsw_url 作为参数填上（Apple 官方 Restore.ipsw 直链）"
+            exit 1
+          fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "IPSW URL: $URL"
+
+      - name: 下载 IPSW
+        run: |
+          mkdir -p ipsw
+          curl -L --fail --retry 3 -o "ipsw/$(basename '${{ steps.ipsw.outputs.url }}')" '${{ steps.ipsw.outputs.url }}'
+          ls -lh ipsw/
+          df -h /
+
+      - name: 打印 CLI 用法（mode=help）
+        if: inputs.mode == 'help'
+        working-directory: UniXNU
+        run: |
+          ls -la
+          ./unixnu --help || true
+          echo "===== build ====="
+          ./unixnu build --help || true
+          echo "===== build userdata ====="
+          ./unixnu build userdata --help || true
+
+      - name: 干跑（mode=dry-run）
+        if: inputs.mode == 'dry-run'
+        working-directory: UniXNU
+        run: |
+          ./unixnu build userdata -D ../device --os "${{ inputs.os_profile }}" \
+            --ipsw "$PWD/../ipsw/$(basename '${{ steps.ipsw.outputs.url }}')" --dry-run
+
+      - name: 构建 userdata-root.img（mode=build）
+        if: inputs.mode == 'build'
+        working-directory: UniXNU
+        run: |
+          ./unixnu build userdata -D ../device --os "${{ inputs.os_profile }}" \
+            --ipsw "$PWD/../ipsw/$(basename '${{ steps.ipsw.outputs.url }}')"
+
+      - name: 收集产物
+        if: inputs.mode == 'build'
+        run: |
+          echo "--- 找出来的候选产物 ---"
+          find . -name 'userdata-root.img' -o -name '*.dbr' | head -n 40
+          mkdir -p out-artifact
+          find . -name 'userdata-root.img' -exec cp -v {} out-artifact/ \;
+          ls -lh out-artifact/
+
+      - name: 上传产物
+        if: inputs.mode == 'build'
+        uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root
+          path: out-artifact/
+          if-no-files-found: warn
+          retention-days: 5
