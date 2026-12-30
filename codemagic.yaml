@@ -85,6 +85,12 @@ workflows:
           git log -1 --oneline
           ls profiles/os/
           cat "profiles/os/$OS_PROFILE/profile.toml" || true
+      - name: 安装工具链
+        script: |
+          set -e
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install blacktop/tap/ipsw
+          for t in aea ipsw hdiutil xcrun; do command -v "$t" || echo "missing: $t"; done
       - name: build userdata-root
         script: |
           set -e
