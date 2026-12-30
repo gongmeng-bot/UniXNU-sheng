@@ -71,14 +71,7 @@ jobs:
           if [ -n "$INPUT_REF" ]; then
             TARGET="$INPUT_REF"
           else
-            TARGET=$(python3 - <<'PY'
-import re, pathlib
-p = pathlib.Path('device/configs/companion-pins.toml')
-txt = p.read_text() if p.exists() else ''
-m = re.search(r'unixnu\s*=\s*"([0-9a-fA-F]{7,40})"', txt)
-print(m.group(1) if m else '')
-PY
-            )
+            TARGET=$(grep -oE 'unixnu[[:space:]]*=[[:space:]]*"[0-9a-fA-F]{7,40}"' device/configs/companion-pins.toml 2>/dev/null | head -n1 | grep -oE '[0-9a-fA-F]{7,40}' || true)
           fi
           if [ -n "$TARGET" ]; then
             echo "checkout UniXNU @ $TARGET"
