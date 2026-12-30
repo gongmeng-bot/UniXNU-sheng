@@ -1,7 +1,10 @@
 # Codemagic CI：用 macOS M2 机器构建 macOS 的 userdata-root.img
 # 免费额度：个人账号每月 250 分钟 macOS M2，单次最长 120 分钟
 #
-# 用法：Codemagic → 选这个仓库 → 先跑 workflow “help” 看 CLI 用法，再跑 “userdata-root”
+# 三个 workflow：
+#   help          —— 打印 unixnu CLI 用法（约 1 分钟，几乎不耗额度）
+#   dry-run       —— 校验参数与镜像尺寸，不写盘
+#   userdata-root —— 正式构建 userdata-root.img，产物在 out-artifact/
 
 workflows:
   help:
@@ -12,21 +15,49 @@ workflows:
       - name: clone UniXNU and print CLI help
         script: |
           set -e
-          REF=$(grep -oE 'unixnu[[:space:]]*=[[:space:]]*"[0-9a-fA-F]{7,40}"' configs/companion-pins.toml 2>/dev/null | head -n1 | grep -oE '[0-9a-fA-F]{7,40}' || true)
+          REF=$(awk -F'"' '/^\[companion\.unixnu\]/{f=1;next} f&&/^commit/{print $2;exit}' configs/companion-pins.toml)
           echo "companion pin: $REF"
-          cat configs/companion-pins.toml || true
           git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
           cd UniXNU
-          if [ -n "$REF" ]; then git fetch --depth 1 origin "$REF" || git fetch origin; git checkout "$REF"; fi
+          if [ -n "$REF" ]; then git fetch --depth 1 origin "$REF"; git checkout "$REF"; fi
           git log -1 --oneline
-          echo "--- df ---"
-          df -h /
-          ls -la
+          echo "--- profiles/os ---"
+          ls profiles/os/ || true
           ./unixnu --help || true
-          echo "===== build ====="
-          ./unixnu build --help || true
           echo "===== build userdata ====="
           ./unixnu build userdata --help || true
+
+  dry-run:
+    name: userdata build dry-run
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      vars:
+        OS_PROFILE: macos-27
+        CHIP_ID: "00000001"
+    scripts:
+      - name: 空间自检
+        script: |
+          set -e
+          df -h /
+      - name: clone UniXNU 并对齐 pin
+        script: |
+          set -e
+          REF=$(awk -F'"' '/^\[companion\.unixnu\]/{f=1;next} f&&/^commit/{print $2;exit}' configs/companion-pins.toml)
+          echo "companion pin: $REF"
+          git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
+          cd UniXNU
+          if [ -n "$REF" ]; then git fetch --depth 1 origin "$REF"; git checkout "$REF"; fi
+          git log -1 --oneline
+          echo "--- profiles/os ---"
+          ls profiles/os/
+          echo "--- 目标 profile ---"
+          cat "profiles/os/$OS_PROFILE/profile.toml" 2>/dev/null || echo "no such profile"
+      - name: dry-run
+        script: |
+          set -e
+          cd UniXNU
+          ./unixnu build userdata -D .. --os "$OS_PROFILE" --init-data --unique-chip-id "$CHIP_ID" --dry-run
 
   userdata-root:
     name: build userdata-root.img
@@ -35,79 +66,37 @@ workflows:
     environment:
       vars:
         OS_PROFILE: macos-27
-
+        CHIP_ID: "00000001"
     scripts:
       - name: 空间自检
         script: |
           set -e
           df -h /
           rm -rf ~/Library/Developer/CoreSimulator/Caches || true
-          rm -rf ~/Library/Caches/Homebrew || true
           df -h /
-
-      - name: clone UniXNU and align to companion pin
+      - name: clone UniXNU 并对齐 pin
         script: |
           set -e
-          REF=$(grep -oE 'unixnu[[:space:]]*=[[:space:]]*"[0-9a-fA-F]{7,40}"' configs/companion-pins.toml 2>/dev/null | head -n1 | grep -oE '[0-9a-fA-F]{7,40}' || true)
+          REF=$(awk -F'"' '/^\[companion\.unixnu\]/{f=1;next} f&&/^commit/{print $2;exit}' configs/companion-pins.toml)
           echo "companion pin: $REF"
           git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
           cd UniXNU
-          if [ -n "$REF" ]; then git fetch --depth 1 origin "$REF" || git fetch origin; git checkout "$REF"; fi
+          if [ -n "$REF" ]; then git fetch --depth 1 origin "$REF"; git checkout "$REF"; fi
           git log -1 --oneline
-
-      - name: toolchain
-        script: |
-          set -e
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw || true
-          echo "/opt/homebrew/opt/llvm/bin" >> "$CM_ENV"
-          echo "/opt/homebrew/opt/lld/bin" >> "$CM_ENV"
-          echo "/opt/homebrew/opt/bison/bin" >> "$CM_ENV"
-          export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
-          rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
-          for t in clang xcodebuild make git ninja cmake dtc aea compression_tool ipsw xcrun; do
-            command -v "$t" >/dev/null || echo "missing tool: $t"
-          done
-
-      - name: 找并下载 Apple IPSW
-        script: |
-          set -e
-          FILE=$(ls UniXNU/profiles/os/*/profile.toml | grep -i "${OS_PROFILE#macos-}" | head -n1 || true)
-          [ -n "$FILE" ] || FILE=$(ls UniXNU/profiles/os/*/profile.toml | head -n1)
-          echo "profile file: $FILE"
-          cat "$FILE" || true
-          URL="$IPSW_URL"
-          if [ -z "$URL" ]; then
-            URL=$(grep -oE 'https://[^"'"'"' ]+\.ipsw' "$FILE" | head -n1 || true)
-          fi
-          if [ -z "$URL" ]; then echo "no IPSW URL found"; exit 1; fi
-          echo "IPSW URL: $URL"
-          mkdir -p ipsw
-          curl -L --fail --retry 3 -o "ipsw/$(basename "$URL")" "$URL"
-          ls -lh ipsw/
-          df -h /
-
-      - name: dry-run
-        script: |
-          set -e
-          export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
-          cd UniXNU
-          IPSW=$(ls ../ipsw/*.ipsw | head -n1)
-          ./unixnu build userdata -D .. --os "$OS_PROFILE" --ipsw "$IPSW" --dry-run
-
+          ls profiles/os/
+          cat "profiles/os/$OS_PROFILE/profile.toml" || true
       - name: build userdata-root
         script: |
           set -e
-          export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
           cd UniXNU
-          IPSW=$(ls ../ipsw/*.ipsw | head -n1)
-          ./unixnu build userdata -D .. --os "$OS_PROFILE" --ipsw "$IPSW"
-
+          ./unixnu build userdata -D .. --os "$OS_PROFILE" --init-data --unique-chip-id "$CHIP_ID"
+          df -h /
       - name: 收集产物
         script: |
           set -e
           mkdir -p out-artifact
           find . -name 'userdata-root.img' -exec cp -v {} out-artifact/ \;
-          ls -lh out-artifact/ || true
+          ls -lh out-artifact/
+          shasum -a 256 out-artifact/*.img || true
     artifacts:
       - out-artifact/*.img
