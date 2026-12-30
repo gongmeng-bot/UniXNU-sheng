@@ -83,6 +83,7 @@ jobs:
           git -C UniXNU log -1 --oneline
 
       - name: 安装工具链
+        if: inputs.mode != 'help'
         run: |
           brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw
           {
@@ -94,6 +95,7 @@ jobs:
           rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
 
       - name: 关键工具自检
+        if: inputs.mode != 'help'
         run: |
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc aea compression_tool ipsw xcrun; do
@@ -103,6 +105,7 @@ jobs:
 
       - name: 找出 Apple IPSW 直链
         id: ipsw
+        if: inputs.mode != 'help'
         env:
           INPUT_URL: ${{ inputs.ipsw_url }}
           PROFILE: ${{ inputs.os_profile }}
@@ -124,6 +127,7 @@ jobs:
           echo "IPSW URL: $URL"
 
       - name: 下载 IPSW
+        if: inputs.mode != 'help'
         run: |
           mkdir -p ipsw
           curl -L --fail --retry 3 -o "ipsw/$(basename '${{ steps.ipsw.outputs.url }}')" '${{ steps.ipsw.outputs.url }}'
