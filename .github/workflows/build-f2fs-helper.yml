@@ -1,0 +1,32 @@
+name: build-f2fs-shrink
+on:
+  push:
+    paths:
+      - '.github/workflows/build-f2fs-helper.yml'
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: compile static aarch64 helper
+        run: |
+          set -e
+          curl -sSLo f2fs-shrink.c "https://raw.githubusercontent.com/UniXNU/UniXNU/8d507acef18c003e276199af3a72edecf27fa881/scripts/dual_sys/f2fs-shrink.c"
+          mkdir -p tools
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra f2fs-shrink.c -o tools/f2fs-shrink
+          file tools/f2fs-shrink
+          sha256sum tools/f2fs-shrink
+      - name: commit binary back
+        run: |
+          set -e
+          git config user.name "unixnu-helper-bot"
+          git config user.email "helper-bot@users.noreply.github.com"
+          git add tools/f2fs-shrink
+          git diff --cached --quiet || git commit -m "add static aarch64 f2fs-shrink helper"
+          git push
