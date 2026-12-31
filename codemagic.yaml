@@ -168,7 +168,13 @@ workflows:
           set -e
           export HOMEBREW_NO_AUTO_UPDATE=1
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup toolchain install stable --profile minimal --no-self-update --component rust-src
+          rustup default stable
+          echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> "$CM_ENV"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo --version
+          rustc --version
+          rustup toolchain list
       - name: 克隆伴生仓库（按 pin）
         script: |
           set -e
