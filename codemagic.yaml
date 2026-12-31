@@ -1,10 +1,11 @@
-# Codemagic CI：用 macOS M2 机器构建 macOS 的 userdata-root.img
+# Codemagic CI：用 macOS M2 机器构建 UniXNU-sheng 的镜像
 # 免费额度：个人账号每月 250 分钟 macOS M2，单次最长 120 分钟
 #
-# 三个 workflow：
+# 四个 workflow：
 #   help          —— 打印 unixnu CLI 用法（约 1 分钟，几乎不耗额度）
 #   dry-run       —— 校验参数与镜像尺寸，不写盘
-#   userdata-root —— 正式构建 userdata-root.img，产物在 out-artifact/
+#   userdata-root —— 构建 userdata-root.img（整块 userdata 布局，产物在 out-artifact/）
+#   boot-image    —— 构建 boot-8gb.img（首次启动必需，产物在 out-artifact/）
 
 workflows:
   help:
@@ -106,3 +107,82 @@ workflows:
           shasum -a 256 out-artifact/*.img || true
     artifacts:
       - out-artifact/*.img
+
+  boot-image:
+    name: build boot-8gb.img
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      vars:
+        OS_PROFILE: macos-27
+        PAGE_SIZE: 16k
+        RAM_TARGET: 8gb
+        CHIP_ID: "00000001"
+    scripts:
+      - name: 空间自检
+        script: |
+          set -e
+          df -h /
+          rm -rf ~/Library/Developer/CoreSimulator/Caches || true
+          df -h /
+      - name: 选择 Xcode
+        script: |
+          set -e
+          XCODE_DEV=""
+          for p in /Applications/Xcode_26.6.app /Applications/Xcode_26.5.app /Applications/Xcode_26.4.app /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.app /Applications/Xcode_26.0.app /Applications/Xcode.app; do
+            if [ -d "$p/Contents/Developer" ]; then XCODE_DEV="$p/Contents/Developer"; break; fi
+          done
+          if [ -z "$XCODE_DEV" ]; then
+            LATEST=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+            [ -n "$LATEST" ] && XCODE_DEV="$LATEST/Contents/Developer"
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "no usable Xcode" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV"
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$CM_ENV"
+          xcodebuild -version
+      - name: 安装工具链
+        script: |
+          set -e
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+      - name: 克隆伴生仓库（按 pin）
+        script: |
+          set -e
+          mkdir -p _companions
+          PIN_UNIXNU=$(awk -F'"' '/^\[companion\.unixnu\]/{f=1;next} f&&/^commit/{print $2;exit}' configs/companion-pins.toml)
+          PIN_NM=$(awk -F'"' '/^\[companion\.nativemetal\]/{f=1;next} f&&/^commit/{print $2;exit}' configs/companion-pins.toml)
+          PIN_UEFI=$(awk -F'"' '/^\[companion\.uefi\]/{f=1;next} f&&/^commit/{print $2;exit}' configs/companion-pins.toml)
+          echo "pins: unixnu=$PIN_UNIXNU nativemetal=$PIN_NM uefi=$PIN_UEFI"
+          clone_at() {
+            url="$1"; dir="$2"; ref="$3"
+            git clone --filter=blob:none "$url" "$dir"
+            ( cd "$dir" && git fetch --depth 1 origin "$ref" && git checkout --detach "$ref" && git submodule update --init --recursive --depth 1 && git log -1 --oneline )
+          }
+          clone_at https://github.com/UniXNU/UniXNU.git _companions/UniXNU "$PIN_UNIXNU"
+          clone_at https://github.com/UniXNU/NativeMetal.git _companions/NativeMetal "$PIN_NM"
+          clone_at https://github.com/UniXNU/uefi-sheng.git _companions/uefi-sheng "$PIN_UEFI"
+          ls -1 _companions
+      - name: 构建 boot 镜像
+        script: |
+          set -e
+          export UNIXNU_UNIQUE_CHIP_ID="$CHIP_ID"
+          export UNIXNU_LAB_PASSWORD=password
+          scripts/package.sh \
+            --os "$OS_PROFILE" \
+            --page-size "$PAGE_SIZE" \
+            --ram "$RAM_TARGET" \
+            --gpu-backend native \
+            --unixnu _companions/UniXNU \
+            --uefi _companions/uefi-sheng
+          df -h /
+      - name: 收集产物
+        script: |
+          set -e
+          mkdir -p out-artifact
+          find _companions/UniXNU -path '*boot/boot*.img' -exec cp -v {} out-artifact/ \;
+          find _companions/UniXNU -name 'package.manifest.json' -exec cp -v {} out-artifact/ \; || true
+          ls -lh out-artifact/
+          shasum -a 256 out-artifact/* || true
+    artifacts:
+      - out-artifact/*
