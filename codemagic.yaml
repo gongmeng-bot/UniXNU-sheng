@@ -211,11 +211,24 @@ workflows:
             --uefi _companions/uefi-sheng \
             --init-data
           df -h /
+      - name: 构建 userdata-root（128 GiB 双系统几何）
+        script: |
+          set -e
+          export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
+          export PYENV_VERSION=3.12.7
+          export UNIXNU_UNIQUE_CHIP_ID="$CHIP_ID"
+          cd _companions/UniXNU
+          ./unixnu build userdata -D ../.. --os "$OS_PROFILE" --init-data --unique-chip-id "$CHIP_ID" 2>&1 | tee /tmp/userdata-build.log
+          echo "--- 几何校验（应为 137438953472 bytes = 128 GiB）---"
+          grep -E 'in a partition of|partition' /tmp/userdata-build.log | tail -10 || true
+          cd ../..
+          df -h /
       - name: 收集产物
         script: |
           set -e
           mkdir -p out-artifact
           find _companions/UniXNU -path '*boot/boot*.img' -exec cp -v {} out-artifact/ \;
+          find _companions/UniXNU -name 'userdata-root.img' -exec cp -v {} out-artifact/ \;
           find _companions/UniXNU -name 'package.manifest.json' -exec cp -v {} out-artifact/ \; || true
           ls -lh out-artifact/
           shasum -a 256 out-artifact/* || true
