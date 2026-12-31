@@ -174,7 +174,8 @@ workflows:
             --ram "$RAM_TARGET" \
             --gpu-backend native \
             --unixnu _companions/UniXNU \
-            --uefi _companions/uefi-sheng
+            --uefi _companions/uefi-sheng \
+            --init-data
           df -h /
       - name: 收集产物
         script: |
