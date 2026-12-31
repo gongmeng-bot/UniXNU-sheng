@@ -108,6 +108,29 @@ workflows:
     artifacts:
       - out-artifact/*.img
 
+  f2fs-helper:
+    name: build static f2fs-shrink helper
+    instance_type: linux_x2
+    max_build_duration: 30
+    environment:
+      vars:
+        SRC_PIN: 8d507acef18c003e276199af3a72edecf27fa881
+    scripts:
+      - name: 交叉编译静态 AArch64 助手
+        script: |
+          set -e
+          sudo apt-get update -y
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          mkdir -p out-helper
+          curl -sSLo f2fs-shrink.c "https://raw.githubusercontent.com/UniXNU/UniXNU/$SRC_PIN/scripts/dual_sys/f2fs-shrink.c"
+          ls -l f2fs-shrink.c
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror f2fs-shrink.c -o out-helper/f2fs-shrink
+          file out-helper/f2fs-shrink
+          sha256sum out-helper/f2fs-shrink
+          ls -lh out-helper
+    artifacts:
+      - out-helper/f2fs-shrink
+
   boot-image:
     name: build boot-8gb.img
     instance_type: mac_mini_m2
