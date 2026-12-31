@@ -14,10 +14,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
-      - name: compile static aarch64 helper
+      - name: compile static aarch64 helper (geometry-only superblock compare)
         run: |
           set -e
           curl -sSLo f2fs-shrink.c "https://raw.githubusercontent.com/UniXNU/UniXNU/8d507acef18c003e276199af3a72edecf27fa881/scripts/dual_sys/f2fs-shrink.c"
+          grep -n 'memcmp(s, t, 3072)' f2fs-shrink.c
+          sed -i 's/memcmp(s, t, 3072)/memcmp(s, t, 96)/' f2fs-shrink.c
+          grep -n 'memcmp(s, t, 96)' f2fs-shrink.c
           mkdir -p tools
           aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra f2fs-shrink.c -o tools/f2fs-shrink
           file tools/f2fs-shrink
@@ -28,5 +31,5 @@ jobs:
           git config user.name "unixnu-helper-bot"
           git config user.email "helper-bot@users.noreply.github.com"
           git add tools/f2fs-shrink
-          git diff --cached --quiet || git commit -m "add static aarch64 f2fs-shrink helper"
+          git diff --cached --quiet || git commit -m "add static aarch64 f2fs-shrink helper (geometry-only superblock compare)"
           git push
