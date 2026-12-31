@@ -166,6 +166,11 @@ workflows:
       - name: 构建 boot 镜像
         script: |
           set -e
+          # Codemagic 镜像里的 pyenv shim 会劫持 python3.13（未安装），导致 meson 配置失败
+          export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
+          export PYENV_VERSION=3.12.7
+          hash -r
+          echo "python3: $(command -v python3) $(python3 --version 2>&1)"
           export UNIXNU_UNIQUE_CHIP_ID="$CHIP_ID"
           export UNIXNU_LAB_PASSWORD=password
           scripts/package.sh \
