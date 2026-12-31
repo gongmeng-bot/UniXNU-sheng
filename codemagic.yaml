@@ -168,10 +168,15 @@ workflows:
           set -e
           export HOMEBREW_NO_AUTO_UPDATE=1
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          RUSTUP_PREFIX="$(brew --prefix rustup)"
+          export PATH="$RUSTUP_PREFIX/bin:$PATH"
           rustup toolchain install stable --profile minimal --no-self-update --component rust-src
           rustup default stable
-          echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> "$CM_ENV"
-          export PATH="$HOME/.cargo/bin:$PATH"
+          # brew 的 rustup 是 keg-only，不生成 ~/.cargo/bin 里的 cargo shim，需把工具链自身 bin 目录加入 PATH
+          TOOLCHAIN_BIN="$(dirname "$(rustup which cargo)")"
+          echo "工具链 bin: $TOOLCHAIN_BIN"
+          echo "export PATH=\"$TOOLCHAIN_BIN:$PATH\"" >> "$CM_ENV"
+          export PATH="$TOOLCHAIN_BIN:$PATH"
           cargo --version
           rustc --version
           rustup toolchain list
