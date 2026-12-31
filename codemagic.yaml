@@ -175,7 +175,7 @@ workflows:
           # brew 的 rustup 是 keg-only，不生成 ~/.cargo/bin 里的 cargo shim，需把工具链自身 bin 目录加入 PATH
           TOOLCHAIN_BIN="$(dirname "$(rustup which cargo)")"
           echo "工具链 bin: $TOOLCHAIN_BIN"
-          echo "export PATH=\"$TOOLCHAIN_BIN:$PATH\"" >> "$CM_ENV"
+          echo "PATH=$TOOLCHAIN_BIN:$PATH" >> "$CM_ENV"
           export PATH="$TOOLCHAIN_BIN:$PATH"
           cargo --version
           rustc --version
@@ -205,6 +205,10 @@ workflows:
           export PYENV_VERSION=3.12.7
           hash -r
           echo "python3: $(command -v python3) $(python3 --version 2>&1)"
+          # Homebrew rustup 为 keg-only，兜底把 rustup 与 stable 工具链 bin 加进 PATH
+          export PATH="$(brew --prefix rustup)/bin:$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
+          hash -r
+          echo "cargo: $(command -v cargo) $(cargo --version 2>&1)"
           export UNIXNU_UNIQUE_CHIP_ID="$CHIP_ID"
           export UNIXNU_LAB_PASSWORD=password
           scripts/package.sh \
@@ -221,6 +225,9 @@ workflows:
           set -e
           export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
           export PYENV_VERSION=3.12.7
+          export PATH="$(brew --prefix rustup)/bin:$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
+          hash -r
+          echo "cargo: $(command -v cargo) $(cargo --version 2>&1)"
           export UNIXNU_UNIQUE_CHIP_ID="$CHIP_ID"
           cd _companions/UniXNU
           ./unixnu build userdata -D ../.. --os "$OS_PROFILE" --init-data --unique-chip-id "$CHIP_ID" 2>&1 | tee /tmp/userdata-build.log
