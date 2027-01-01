@@ -219,6 +219,37 @@ workflows:
           grep -n 'wanted\[\]' "$SF"
           grep -qF 'wanted[] = "unixnu";' "$SF" || { echo "FAIL: 补丁未生效" >&2; exit 1; }
           git -C drivers/ShengUfs status --porcelain
+      - name: 注入 UFS 诊断跟踪（IOLog 心跳 + 检查点 panic）
+        script: |
+          set -e
+          python3 - <<'PY'
+          p = 'drivers/ShengUfs/NativeUfs.cpp'
+          s = open(p, encoding='utf-8').read()
+          edits = [
+            ('  native_ufs_root_step = 1;\n', '  IOLog ("UFSDBG: enter startRoot\\n");\n'),
+            ('  native_ufs_root_step = 2;\n', '  IOLog ("UFSDBG: step1 hostBringUp done\\n");\n'),
+            ('  native_ufs_root_step = 3;\n', '  IOLog ("UFSDBG: step2 findRootLayout done\\n");\n'),
+            ('  gStoreGeometry = { true, layout->userdataFirst', '  IOLog ("UFSDBG: step3 manifest ok windows=%u objects=%u imageBytes=%llu\\n", layout->windows, layout->objects, layout->imageBytes);\n'),
+            ('  if (!ufsBuildRootPlan (names, layout->windows, gPublicationPlan)) {', '  IOLog ("UFSDBG: building root plan\\n");\n'),
+            ('  if (!IOService::start (provider)) {', '  IOLog ("UFSDBG: plan ok, calling IOService::start\\n");\n'),
+            ('      if (!device || !device->init (static_cast<OSDictionary *> (nullptr)) ||', '      IOLog ("UFSDBG: prepare window %u name=%s\\n", index, layout->window[index].name);\n'),
+            ('  if (!hashPolicyTable (lba, hashBytes, gScratch, pageHashes, nullptr, digest)) return false;', '  IOLog ("UFSDBG: cached table hash lba=%llu bytes=%llu\\n", lba, hashBytes);\n'),
+            ('    if (!readPolicyTable (label, reinterpret_cast<uint8_t *> (verifiedStorage) + VR_HEADER_BYTES + VR_SIGNATURE_BYTES,', '    IOLog ("UFSDBG: reading table object bytes=%llu\\n", hashBytes);\n'),
+            ('static bool hostBringUp (const char **why)\n{\n', 'static bool hostBringUp (const char **why)\n{\n  IOLog ("UFSDBG: hostBringUp entry\\n");\n'),
+          ]
+          for before, ins in edits:
+            n = s.count(before)
+            assert n == 1, ('anchor count %d' % n, before.strip()[:60])
+            s = s.replace(before, ins + before)
+          tail = '  UfsRootPublicationResult result = ufsPrepareRootWindows (operations, layout->windows);'
+          assert s.count(tail) == 1
+          s = s.replace(tail, '  panic ("UFSDBG checkpoint: steps 1-4 and IOService::start all returned; about to prepare root windows");\n' + tail)
+          open(p, 'w', encoding='utf-8').write(s)
+          print('patched', len(edits) + 1, 'sites')
+          PY
+          echo "--- UFSDBG 注入点 ---"
+          grep -n 'UFSDBG' drivers/ShengUfs/NativeUfs.cpp
+          grep -c 'UFSDBG' drivers/ShengUfs/NativeUfs.cpp
       - name: 第一遍写根镜像（只为取得窗口原始字节）
         script: |
           set -eo pipefail
