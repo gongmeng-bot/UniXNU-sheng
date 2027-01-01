@@ -220,6 +220,44 @@ workflows:
             --uefi _companions/uefi-sheng \
             --init-data
           df -h /
+      - name: 重新嵌入 UEFI 载荷并闸门校验
+        script: |
+          set -e
+          export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
+          export PYENV_VERSION=3.12.7
+          export PATH="$(brew --prefix rustup)/bin:$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
+          hash -r
+          export UNIXNU_PAGE_SIZE=16384
+          export UNIXNU_GPU_BACKEND=native
+          export UNIXNU_UNIQUE_CHIP_ID="$CHIP_ID"
+          export UNIXNU_LAB_PASSWORD=password
+          REPO="$PWD"
+          WORK="$REPO/_companions/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          PAYLOAD="$WORK/payload/payload.img"
+          IMG="$WORK/boot/boot-8gb.img"
+          ls -l "$PAYLOAD" "$IMG"
+          echo "payload sha256: $(shasum -a 256 "$PAYLOAD" | awk '{print $1}')"
+          echo "旧镜像大小: $(stat -f%z "$IMG")"
+          cd _companions/UniXNU
+          ./unixnu bootimg -D "$REPO" --os macos-27 --uefi "$REPO/_companions/uefi-sheng" \
+            --ramdisk "$PAYLOAD" -o "$IMG" 2>&1 | tee /tmp/repack.log
+          cd "$REPO"
+          echo "--- boot.json ---"
+          cat "$WORK/boot/boot.json" || true
+          SIZE=$(stat -f%z "$IMG")
+          echo "新镜像大小: $SIZE"
+          COUNT=$(LC_ALL=C grep -a -c 'UNXNFAT1' "$IMG" || true)
+          echo "UNXNFAT1 命中: ${COUNT:-0}"
+          shasum -a 256 "$IMG"
+          if [ "$SIZE" -lt 150000000 ]; then
+            echo "FAIL: boot 镜像只有 $SIZE 字节，载荷没有嵌入（预期 >= 150000000）" >&2
+            exit 1
+          fi
+          if [ "${COUNT:-0}" -lt 1 ]; then
+            echo "FAIL: boot 镜像里找不到 UNXNFAT1 载荷" >&2
+            exit 1
+          fi
+          echo "OK: boot 镜像已包含 UEFI 载荷"
       - name: 构建 userdata-root（128 GiB 双系统几何）
         script: |
           set -e
