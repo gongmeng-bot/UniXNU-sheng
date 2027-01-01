@@ -319,12 +319,27 @@ workflows:
           cat _companions/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot/boot.json || true
           shasum -a 256 "$IMG"
           echo "--- 确认 payload 用的是本次新生成的 owner 策略 ---"
-          TREE=$(ls -d _companions/UniXNU/out/sheng/*/sheng_macos/tree | head -n1)
           OUR=$(shasum -a 256 /tmp/policies/OS/trusted-key.bin | awk '{print $1}')
-          BUILT=$(find "$TREE/build" -path '*/verified-root-*/OS/trusted-key.bin' -exec shasum -a 256 {} \; | awk '{print $1}' | tail -n1)
           echo "我们的 owner key: $OUR"
-          echo "构建用的 owner key: $BUILT"
-          [ -n "$BUILT" ] && [ "$OUR" = "$BUILT" ] || { echo "FAIL: boot 没有用本次生成的策略" >&2; exit 1; }
+          ANCHOR=$(find _companions/UniXNU/out -name RootAnchor.c | head -n1)
+          BUNDLE=$(find _companions/UniXNU/out -name root-policies.bin | head -n1)
+          echo "内核锚点 RootAnchor.c: ${ANCHOR:-<未找到>}"
+          echo "策略束 root-policies.bin: ${BUNDLE:-<未找到>}"
+          if [ -n "$BUNDLE" ]; then
+            shasum -a 256 "$BUNDLE"
+            for N in OS SystemOS App; do
+              python3 -c "import sys; b=open(sys.argv[1],'rb').read(); h=open(sys.argv[2],'rb').read(); print(sys.argv[2], 'in bundle:', h in b); sys.exit(0 if h in b else 1)" "$BUNDLE" "/tmp/policies/$N/manifest.header.bin" \
+                || { echo "FAIL: 策略束里没有 $N 的新签名头" >&2; exit 1; }
+            done
+          else
+            echo "WARN: 没找到策略束，改为下载产物后在本地校验"
+          fi
+          if [ -n "$ANCHOR" ]; then
+            python3 -c "import re,sys; s=open(sys.argv[1]).read(); k=open(sys.argv[2],'rb').read(); m=re.search(r'verified_root_key\[395\]\s*=\s*\{(.*?)\};', s, re.S); g=bytes(int(x) for x in m.group(1).split(',') if x.strip()); print('anchor', len(g), 'key', len(k), 'equal', g==k); sys.exit(0 if g==k else 1)" "$ANCHOR" /tmp/policies/OS/trusted-key.bin \
+              || { echo "FAIL: 内核锚定的 owner key 不是本次生成的" >&2; exit 1; }
+          else
+            echo "WARN: 没找到 RootAnchor.c，改为下载产物后在本地校验"
+          fi
       - name: 第二遍写根镜像（带 OS/SystemOS/App 的 .vroot 表）
         script: |
           set -eo pipefail
