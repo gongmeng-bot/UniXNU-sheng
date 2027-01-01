@@ -258,12 +258,12 @@ workflows:
           export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
           export PYENV_VERSION=3.12.7
           hash -r
-          TREE=$(ls -d _companions/UniXNU/out/sheng/*/sheng_macos/tree | head -n1)
-          echo "TREE=$TREE"
-          test -d "$TREE" || { echo "FAIL: 找不到组装树 $TREE" >&2; exit 1; }
-          # profile 里固定的卷 UUID（macos-27.3-26C5035r）
+          # userdata 单独构建不会组装 kernel tree，这里用独立目录承载 hashes.bin，
+          # 签名头则直接覆盖到设备仓库的 shipped policies 目录（payload 构建读的就是它）
+          PT=/tmp/policies-tree
+          rm -rf "$PT"; mkdir -p "$PT"
           python3 _companions/UniXNU/scripts/make-root-policies.py \
-            --tree "$TREE" \
+            --tree "$PT" \
             --output /tmp/policies \
             --window "OS=/tmp/win/OS.img:84581E99-85BE-4957-AC53-2947E887B3E4" \
             --window "SystemOS=/tmp/win/SystemOS.img:6678E466-2F88-4C56-9408-DC7361BAA0BA" \
@@ -271,7 +271,16 @@ workflows:
           echo "--- 签名头 ---"
           ls -l /tmp/policies/*/
           echo "--- .vroot 表 ---"
-          ls -l "$TREE"/build/verified-root-*/hashes.bin
+          ls -l "$PT"/build/verified-root-*/hashes.bin
+          POL=$(ls -d scripts/policies/macos-27* | head -n1)
+          echo "shipped policies 目录: $POL"
+          test -d "$POL" || { echo "FAIL: 找不到 $POL" >&2; exit 1; }
+          for N in OS SystemOS App; do
+            cp -v "/tmp/policies/$N/manifest.header.bin" "/tmp/policies/$N/trusted-key.bin" "/tmp/policies/$N/verification.json" "$POL/$N/"
+          done
+          echo "--- 覆盖后的 shipped policies ---"
+          shasum -a 256 "$POL"/*/manifest.header.bin "$POL"/*/trusted-key.bin
+          python3 -c "import json;[print(n, json.load(open('$POL/'+n+'/verification.json'))['image_sha256'][:16], json.load(open('$POL/'+n+'/verification.json'))['blocks_verified']) for n in ('OS','SystemOS','App')]"
           rm -rf /tmp/win
           df -h /
       - name: 构建 boot 镜像
@@ -322,8 +331,7 @@ workflows:
           export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
           export PYENV_VERSION=3.12.7
           hash -r
-          TREE=$(ls -d _companions/UniXNU/out/sheng/*/sheng_macos/tree | head -n1)
-          TREE_ABS=$(cd "$TREE" && pwd)
+          TREE_ABS=$(cd /tmp/policies-tree && pwd)
           for N in OS SystemOS App; do
             F="$TREE_ABS/build/verified-root-$N/hashes.bin"
             test -s "$F" || { echo "FAIL: 缺表 $F" >&2; exit 1; }
@@ -345,7 +353,7 @@ workflows:
           find _companions/UniXNU -name 'userdata-root.img' -exec cp -v {} out-artifact/ \;
           find _companions/UniXNU -name 'userdata-root.json' -exec cp -v {} out-artifact/ \; || true
           echo "--- 根镜像清单（应为 version 2、3 window + 3 object） ---"
-          jq -r '"version=\(.image_bytes) windows=\([.windows[]|.name]|join(",")) objects=\([.objects[]|.name]|join(","))"' out-artifact/userdata-root.json || true
+          jq -r '"bytes=\(.image_bytes) windows=\([.windows[]|.name]|join(",")) objects=\([(.objects//[])|.[]|.name]|join(","))"' out-artifact/userdata-root.json || true
           ls -lh out-artifact/
           shasum -a 256 out-artifact/* || true
     artifacts:
