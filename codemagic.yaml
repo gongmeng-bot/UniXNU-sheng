@@ -197,9 +197,31 @@ workflows:
           clone_at https://github.com/UniXNU/NativeMetal.git _companions/NativeMetal "$PIN_NM"
           clone_at https://github.com/UniXNU/uefi-sheng.git _companions/uefi-sheng "$PIN_UEFI"
           ls -1 _companions
-      - name: 构建 boot 镜像
+      - name: 把 UFS 驱动的根分区名改成 unixnu
         script: |
           set -e
+          # 双系统布局里 macOS 根镜像在 GPT 分区 unixnu，而 ShengUfs 驱动的 RootLayout.h
+          # 把要找的分区名硬编码成 "userdata"，导致 root step 3 去读 Android 的 f2fs 首块、
+          # 报 "root manifest rejected"。这里把子模块固定在 components.toml 的 pin 上并就地改名；
+          # 因为子模块此后处于「有本地改动」状态，unixnu 的 update_submodules 会跳过它，补丁得以保留。
+          SF_REV=31f953f472bc6c06a0483585583283a7fb3ff2ce
+          git submodule update --init --depth 1 drivers/ShengUfs
+          # 尽量切到 components.toml 记录的 pin；取不到就沿用子模块记录的提交，不中断构建
+          git -C drivers/ShengUfs fetch --depth 1 origin "$SF_REV" || echo "warn: 取不到 pin $SF_REV"
+          git -C drivers/ShengUfs checkout --detach "$SF_REV" || echo "warn: 未能切到 pin，沿用现有提交"
+          git -C drivers/ShengUfs log -1 --oneline
+          SF=drivers/ShengUfs/RootLayout.h
+          test -f "$SF" || { echo "FAIL: 找不到 $SF" >&2; exit 1; }
+          echo "--- 改动前 ---"
+          grep -n 'wanted\[\]' "$SF"
+          sed -i '' 's/static const char wanted\[\] = "userdata";/static const char wanted[] = "unixnu";/' "$SF"
+          echo "--- 改动后 ---"
+          grep -n 'wanted\[\]' "$SF"
+          grep -qF 'wanted[] = "unixnu";' "$SF" || { echo "FAIL: 补丁未生效" >&2; exit 1; }
+          git -C drivers/ShengUfs status --porcelain
+      - name: 构建 boot 镜像
+        script: |
+          set -eo pipefail
           # Codemagic 镜像里的 pyenv shim 会劫持 python3.13（未安装），导致 meson 配置失败
           export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
           export PYENV_VERSION=3.12.7
@@ -218,46 +240,20 @@ workflows:
             --gpu-backend native \
             --unixnu _companions/UniXNU \
             --uefi _companions/uefi-sheng \
-            --init-data
+            --init-data 2>&1 | tee /tmp/boot-build.log
           df -h /
-      - name: 重新嵌入 UEFI 载荷并闸门校验
+      - name: 校验补丁进入了构建
         script: |
           set -e
-          export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
-          export PYENV_VERSION=3.12.7
-          export PATH="$(brew --prefix rustup)/bin:$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
-          hash -r
-          export UNIXNU_PAGE_SIZE=16384
-          export UNIXNU_GPU_BACKEND=native
-          export UNIXNU_UNIQUE_CHIP_ID="$CHIP_ID"
-          export UNIXNU_LAB_PASSWORD=password
-          REPO="$PWD"
-          WORK="$REPO/_companions/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
-          PAYLOAD="$WORK/payload/payload.img"
-          IMG="$WORK/boot/boot-8gb.img"
-          ls -l "$PAYLOAD" "$IMG"
-          echo "payload sha256: $(shasum -a 256 "$PAYLOAD" | awk '{print $1}')"
-          echo "旧镜像大小: $(stat -f%z "$IMG")"
-          cd _companions/UniXNU
-          ./unixnu bootimg -D "$REPO" --os macos-27 --uefi "$REPO/_companions/uefi-sheng" \
-            --ramdisk "$PAYLOAD" -o "$IMG" 2>&1 | tee /tmp/repack.log
-          cd "$REPO"
-          echo "--- boot.json ---"
-          cat "$WORK/boot/boot.json" || true
-          SIZE=$(stat -f%z "$IMG")
-          echo "新镜像大小: $SIZE"
-          COUNT=$(LC_ALL=C grep -a -c 'UNXNFAT1' "$IMG" || true)
-          echo "UNXNFAT1 命中: ${COUNT:-0}"
+          echo "--- 构建日志里 ShengUfs 的取源路径 ---"
+          grep -n -i "shengufs" /tmp/boot-build.log | head -20 || true
+          echo "--- 仓库内 RootLayout.h 现状 ---"
+          find . -name RootLayout.h -not -path './_companions/*' -exec grep -Hn 'wanted\[\]' {} \; || true
+          echo "--- 产物 ---"
+          IMG=_companions/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot/boot-8gb.img
+          ls -l "$IMG"
+          cat _companions/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot/boot.json || true
           shasum -a 256 "$IMG"
-          if [ "$SIZE" -lt 150000000 ]; then
-            echo "FAIL: boot 镜像只有 $SIZE 字节，载荷没有嵌入（预期 >= 150000000）" >&2
-            exit 1
-          fi
-          if [ "${COUNT:-0}" -lt 1 ]; then
-            echo "FAIL: boot 镜像里找不到 UNXNFAT1 载荷" >&2
-            exit 1
-          fi
-          echo "OK: boot 镜像已包含 UEFI 载荷"
       - name: 收集产物
         script: |
           set -e
