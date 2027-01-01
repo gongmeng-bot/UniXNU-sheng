@@ -167,7 +167,7 @@ workflows:
         script: |
           set -e
           export HOMEBREW_NO_AUTO_UPDATE=1
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang jq
           RUSTUP_PREFIX="$(brew --prefix rustup)"
           export PATH="$RUSTUP_PREFIX/bin:$PATH"
           rustup toolchain install stable --profile minimal --no-self-update --component rust-src
@@ -219,6 +219,61 @@ workflows:
           grep -n 'wanted\[\]' "$SF"
           grep -qF 'wanted[] = "unixnu";' "$SF" || { echo "FAIL: 补丁未生效" >&2; exit 1; }
           git -C drivers/ShengUfs status --porcelain
+      - name: 第一遍写根镜像（只为取得窗口原始字节）
+        script: |
+          set -eo pipefail
+          # pyenv shim 会劫持 python3.13，排除后固定 3.12.7
+          export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
+          export PYENV_VERSION=3.12.7
+          hash -r
+          echo "python3: $(command -v python3) $(python3 --version 2>&1)"
+          # 这一遍先产出现有形态的 v1 根镜像（只有 window），用于切出与最终镜像逐字节相同的窗口内容
+          ( cd _companions/UniXNU && ./unixnu build userdata -D ../.. --os "$OS_PROFILE" --init-data --unique-chip-id "$CHIP_ID" ) 2>&1 | tee /tmp/ud-pass1.log
+          df -h /
+      - name: 从根镜像切出三个窗口并核对 sha256
+        script: |
+          set -eo pipefail
+          IMG=$(find _companions/UniXNU -name 'userdata-root.img' | head -n1)
+          JSON=$(find _companions/UniXNU -name 'userdata-root.json' | head -n1)
+          echo "IMG=$IMG"
+          echo "JSON=$JSON"
+          mkdir -p /tmp/win
+          for N in OS SystemOS App; do
+            OFF=$(jq -r --arg n "$N" '.windows[]|select(.name==$n)|.offset' "$JSON")
+            SIZE=$(jq -r --arg n "$N" '.windows[]|select(.name==$n)|.size' "$JSON")
+            SHA=$(jq -r --arg n "$N" '.windows[]|select(.name==$n)|.sha256' "$JSON")
+            if [ -z "$OFF" ] || [ "$OFF" = "null" ]; then echo "FAIL: 清单里没有窗口 $N" >&2; exit 1; fi
+            dd if="$IMG" of="/tmp/win/$N.img" bs=4096 skip=$((OFF/4096)) count=$((SIZE/4096)) 2>/dev/null
+            GOT=$(shasum -a 256 "/tmp/win/$N.img" | awk '{print $1}')
+            echo "$N offset=$OFF size=$SIZE sha=$GOT"
+            [ "$GOT" = "$SHA" ] || { echo "FAIL: $N 切片 sha 与镜像清单不符" >&2; exit 1; }
+          done
+          ls -l /tmp/win
+          # 释放第一遍镜像，给第二遍腾空间
+          rm -f "$IMG" "$JSON"
+          df -h /
+      - name: 生成 owner root policies（签名头 + .vroot 表）
+        script: |
+          set -eo pipefail
+          export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
+          export PYENV_VERSION=3.12.7
+          hash -r
+          TREE=$(ls -d _companions/UniXNU/out/sheng/*/sheng_macos/tree | head -n1)
+          echo "TREE=$TREE"
+          test -d "$TREE" || { echo "FAIL: 找不到组装树 $TREE" >&2; exit 1; }
+          # profile 里固定的卷 UUID（macos-27.3-26C5035r）
+          python3 _companions/UniXNU/scripts/make-root-policies.py \
+            --tree "$TREE" \
+            --output /tmp/policies \
+            --window "OS=/tmp/win/OS.img:84581E99-85BE-4957-AC53-2947E887B3E4" \
+            --window "SystemOS=/tmp/win/SystemOS.img:6678E466-2F88-4C56-9408-DC7361BAA0BA" \
+            --window "App=/tmp/win/App.img:F2AEA010-C8EB-4AF8-92A9-4B90781CD668" 2>&1 | tee /tmp/make-policies.log
+          echo "--- 签名头 ---"
+          ls -l /tmp/policies/*/
+          echo "--- .vroot 表 ---"
+          ls -l "$TREE"/build/verified-root-*/hashes.bin
+          rm -rf /tmp/win
+          df -h /
       - name: 构建 boot 镜像
         script: |
           set -eo pipefail
@@ -254,12 +309,43 @@ workflows:
           ls -l "$IMG"
           cat _companions/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot/boot.json || true
           shasum -a 256 "$IMG"
+          echo "--- 确认 payload 用的是本次新生成的 owner 策略 ---"
+          TREE=$(ls -d _companions/UniXNU/out/sheng/*/sheng_macos/tree | head -n1)
+          OUR=$(shasum -a 256 /tmp/policies/OS/trusted-key.bin | awk '{print $1}')
+          BUILT=$(find "$TREE/build" -path '*/verified-root-*/OS/trusted-key.bin' -exec shasum -a 256 {} \; | awk '{print $1}' | tail -n1)
+          echo "我们的 owner key: $OUR"
+          echo "构建用的 owner key: $BUILT"
+          [ -n "$BUILT" ] && [ "$OUR" = "$BUILT" ] || { echo "FAIL: boot 没有用本次生成的策略" >&2; exit 1; }
+      - name: 第二遍写根镜像（带 OS/SystemOS/App 的 .vroot 表）
+        script: |
+          set -eo pipefail
+          export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)
+          export PYENV_VERSION=3.12.7
+          hash -r
+          TREE=$(ls -d _companions/UniXNU/out/sheng/*/sheng_macos/tree | head -n1)
+          TREE_ABS=$(cd "$TREE" && pwd)
+          for N in OS SystemOS App; do
+            F="$TREE_ABS/build/verified-root-$N/hashes.bin"
+            test -s "$F" || { echo "FAIL: 缺表 $F" >&2; exit 1; }
+            echo "$N.vroot = $(stat -f%z "$F") 字节"
+          done
+          ( cd _companions/UniXNU && ./unixnu build userdata -D ../.. --os "$OS_PROFILE" --init-data --unique-chip-id "$CHIP_ID" \
+              --object "OS.vroot=$TREE_ABS/build/verified-root-OS/hashes.bin" \
+              --object "SystemOS.vroot=$TREE_ABS/build/verified-root-SystemOS/hashes.bin" \
+              --object "App.vroot=$TREE_ABS/build/verified-root-App/hashes.bin" ) 2>&1 | tee /tmp/ud-pass2.log
+          grep -q 'userdata: object ' /tmp/ud-pass2.log || { echo "FAIL: 日志里没有 object 写入记录" >&2; exit 1; }
+          grep 'userdata: object ' /tmp/ud-pass2.log
+          df -h /
       - name: 收集产物
         script: |
           set -e
           mkdir -p out-artifact
           find _companions/UniXNU -name 'boot-8gb.img' -exec cp -v {} out-artifact/ \;
           find _companions/UniXNU -name 'package.manifest.json' -exec cp -v {} out-artifact/ \; || true
+          find _companions/UniXNU -name 'userdata-root.img' -exec cp -v {} out-artifact/ \;
+          find _companions/UniXNU -name 'userdata-root.json' -exec cp -v {} out-artifact/ \; || true
+          echo "--- 根镜像清单（应为 version 2、3 window + 3 object） ---"
+          jq -r '"version=\(.image_bytes) windows=\([.windows[]|.name]|join(",")) objects=\([.objects[]|.name]|join(","))"' out-artifact/userdata-root.json || true
           ls -lh out-artifact/
           shasum -a 256 out-artifact/* || true
     artifacts:
